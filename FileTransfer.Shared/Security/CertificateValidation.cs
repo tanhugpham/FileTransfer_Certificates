@@ -126,6 +126,43 @@ namespace FileTransfer.Shared.Security
             X509Certificate2 certificate,
             string expectedHostname)
         {
+            string foundSans = "";
+
+            // 1. Check Subject Alternative Names (SAN) first
+            foreach (var ext in certificate.Extensions)
+            {
+                if (ext.Oid.Value == "2.5.29.17") // SAN OID
+                {
+                    // Use Format(true) for multi-line output (one entry per line)
+                    string sanText = ext.Format(true);
+                    foundSans = sanText;
+
+                    // Split by newlines AND commas to handle both formats
+                    string[] entries = sanText.Split(
+                        new[] { '\n', '\r', ',' },
+                        StringSplitOptions.RemoveEmptyEntries);
+
+                    foreach (string entry in entries)
+                    {
+                        string trimmed = entry.Trim();
+
+                        // Extract value after "=" (works for "DNS Name=x", 
+                        // "IP Address=x", and Vietnamese localized variants)
+                        int eqIdx = trimmed.IndexOf('=');
+                        if (eqIdx >= 0 && eqIdx < trimmed.Length - 1)
+                        {
+                            string value = trimmed.Substring(eqIdx + 1).Trim();
+                            if (value.Equals(expectedHostname,
+                                StringComparison.OrdinalIgnoreCase))
+                            {
+                                return; // SAN matched
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback: check CN
             string cn = certificate.GetNameInfo(
                 X509NameType.SimpleName,
                 false);
@@ -133,7 +170,9 @@ namespace FileTransfer.Shared.Security
             if (string.IsNullOrWhiteSpace(cn))
             {
                 throw new InvalidOperationException(
-                    "Certificate has no Common Name (CN).");
+                    "Certificate has no Common Name (CN) " +
+                    "and no matching Subject Alternative Name (SAN) for '" +
+                    expectedHostname + "'. SAN found: " + foundSans);
             }
 
             if (!cn.Equals(expectedHostname, StringComparison.OrdinalIgnoreCase))
@@ -141,7 +180,9 @@ namespace FileTransfer.Shared.Security
                 throw new InvalidOperationException(
                     "Certificate CN '" + cn + "' " +
                     "does not match expected hostname '" +
-                    expectedHostname + "'.");
+                    expectedHostname + "'. " +
+                    "SAN found: [" + foundSans.Replace("\r", "").Replace("\n", " | ") + "]. " +
+                    "Regenerate certificate with: tao_certificates.bat");
             }
         }
     }
