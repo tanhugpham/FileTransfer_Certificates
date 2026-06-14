@@ -254,6 +254,11 @@
     <Folder Include="Security\" />
     <Folder Include="Storage\" />
   </ItemGroup>
+  <ItemGroup>
+    <Content Include="..\Certificates\**\*">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+  </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
     <PropertyGroup>

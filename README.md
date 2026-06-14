@@ -1,5 +1,19 @@
 # Secure File Transfer Client-Server
 
+## 📚 Trung tâm tài liệu
+
+| Thư mục | Nội dung | Đối tượng |
+|---------|----------|-----------|
+| [`DOCHIEU/`](DOCHIEU/README.md) | Tài liệu học tập bằng tiếng Việt | Sinh viên, người mới, giảng viên |
+| [`docs/handover/`](docs/handover/README.md) | Tài liệu bàn giao dự án | Developer mới |
+
+**Hướng dẫn:**
+- 👨‍🎓 **Sinh viên / Người mới học**: Đọc `DOCHIEU/` trước (tiếng Việt, dễ hiểu). Bắt đầu từ `00_GIOI_THIEU_DU_AN` → `04_SECURITY` → `09_MTLS` → `08_THREAD_SAFETY`
+- 👨‍💻 **Developer mới**: Đọc `docs/handover/README.md` trước
+- 🎓 **Chuẩn bị bảo vệ**: Xem `DOCHIEU/11_CAU_HOI_BAO_VE/TOP_50_CAU_HOI.md`
+
+---
+
 Ứng dụng truyền file thời gian thực mô hình Client-Server bằng C#, WPF, WinForms, TCP Socket, EF Core và PostgreSQL.
 
 ## Công nghệ sử dụng
@@ -86,4 +100,3 @@ file .env
 thư mục bin/
 thư mục obj/
 thư mục Storage/
-
