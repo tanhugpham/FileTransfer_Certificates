@@ -28,7 +28,8 @@ CA_Storage/
 **/Certificates/*.pfx
 **/Certificates/*.pwd
 **/Certificates/ca.cer
-
+*.zip
+*.rar
 # IDE files
 *.sln.DotSettings.user
 *.csproj.user
