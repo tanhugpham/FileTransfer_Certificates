@@ -1,0 +1,321 @@
+using FileTransfer.CA.Models;
+using Org.BouncyCastle.Asn1;
+using Org.BouncyCastle.Asn1.X509;
+using Org.BouncyCastle.Crypto;
+using Org.BouncyCastle.Crypto.Generators;
+using Org.BouncyCastle.Crypto.Prng;
+using Org.BouncyCastle.Math;
+using Org.BouncyCastle.Pkcs;
+using Org.BouncyCastle.Security;
+using Org.BouncyCastle.X509;
+using Org.BouncyCastle.X509.Extension;
+using System;
+using System.Collections;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using System.Threading.Tasks;
+using BCX509 = Org.BouncyCastle.X509.X509Certificate;
+
+namespace FileTransfer.CA.Services
+{
+    public class CertificateAuthorityService : IDisposable
+    {
+        private readonly string _caStoragePath;
+        private readonly string _caCertificatePath;
+        private readonly string _caPrivateKeyPath;
+        private readonly object _caLock = new object();
+        private readonly ConcurrentDictionary<string, DateTime> _issuedCertificates;
+        private readonly ILogService _log;
+
+        private X509Certificate2 _caCertificate;
+        private AsymmetricKeyParameter _caPrivateKey;
+        private bool _initialized;
+        private bool _disposed;
+
+        private static readonly TimeSpan CertificateValidity = TimeSpan.FromDays(365);
+        private static readonly TimeSpan CaValidity = TimeSpan.FromDays(3650);
+
+        public CertificateAuthorityService(string caStoragePath, ILogService log = null)
+        {
+            _caStoragePath = caStoragePath ?? Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory, "CA_Storage");
+            _caCertificatePath = Path.Combine(_caStoragePath, "ca_certificate.der");
+            _caPrivateKeyPath = Path.Combine(_caStoragePath, "ca_private_key.dat");
+            _issuedCertificates = new ConcurrentDictionary<string, DateTime>();
+            _log = log;
+        }
+
+        public X509Certificate2 CaCertificate => _caCertificate;
+        public string CaStoragePath => _caStoragePath;
+
+        public async Task InitializeAsync(CancellationToken ct = default)
+        {
+            await Task.Run(() =>
+            {
+                lock (_caLock)
+                {
+                    if (_initialized) return;
+                    Directory.CreateDirectory(_caStoragePath);
+                    if (File.Exists(_caCertificatePath) && File.Exists(_caPrivateKeyPath))
+                    {
+                        LoadExistingCa();
+                        _log?.Log("CA: Loaded existing Root CA certificate");
+                    }
+                    else
+                    {
+                        GenerateRootCa();
+                        _log?.Log("CA: Generated new Root CA certificate");
+                    }
+                    _initialized = true;
+                }
+            }, ct);
+        }
+
+        public async Task<CertificateResponseDto> SignCertificateAsync(
+            CertificateSigningRequestDto request,
+            CancellationToken ct = default)
+        {
+            if (!_initialized)
+                throw new InvalidOperationException("CA not initialized");
+
+            return await Task.Run(() =>
+            {
+                lock (_caLock)
+                {
+                    try
+                    {
+                        request.Validate();
+
+                        if (!string.IsNullOrWhiteSpace(request.RequestId) &&
+                            _issuedCertificates.ContainsKey(request.RequestId))
+                        {
+                            return CertificateResponseDto.CreateError("Duplicate request", request.RequestId);
+                        }
+
+                        // Step 1: Import RSA public key from XML (.NET 4.7.2 native)
+                        RSACryptoServiceProvider rsaPub = new RSACryptoServiceProvider();
+                        rsaPub.FromXmlString(request.XmlPublicKey);
+
+                        // Step 2: Convert to BouncyCastle AsymmetricKeyParameter
+                        AsymmetricKeyParameter subjectPublicKey =
+                            DotNetUtilities.GetRsaPublicKey(rsaPub);
+
+                        // Step 3: Create certificate
+                        var certGen = new X509V3CertificateGenerator();
+                        var random = new SecureRandom(new CryptoApiRandomGenerator());
+
+                        byte[] serialBytes = new byte[8];
+                        random.NextBytes(serialBytes);
+                        serialBytes[0] &= 0x7F;
+                        BigInteger serialNum = new BigInteger(1, serialBytes);
+                        certGen.SetSerialNumber(serialNum);
+
+                        string subj = "CN=" + request.CommonName + ", O=" + request.Organization;
+                        certGen.SetSubjectDN(new X509Name(subj));
+                        certGen.SetIssuerDN(new X509Name(_caCertificate.Subject));
+
+                        DateTime notBefore = DateTime.UtcNow;
+                        DateTime notAfter = notBefore.Add(CertificateValidity);
+                        certGen.SetNotBefore(notBefore);
+                        certGen.SetNotAfter(notAfter);
+                        certGen.SetPublicKey(subjectPublicKey);
+
+                        // SAN
+                        var names = new ArrayList();
+                        foreach (var d in request.DnsNames)
+                            names.Add(new GeneralName(GeneralName.DnsName, d));
+                        foreach (var ip in request.IpAddresses)
+                            names.Add(new GeneralName(GeneralName.IPAddress, ip));
+                        if (names.Count == 0)
+                            names.Add(new GeneralName(GeneralName.DnsName, request.CommonName));
+                        certGen.AddExtension(X509Extensions.SubjectAlternativeName.Id, false,
+                            new GeneralNames((GeneralName[])names.ToArray(typeof(GeneralName))));
+
+                        // EKU
+                        var eku = new ArrayList();
+                        eku.Add(new DerObjectIdentifier(
+                            (request.EntityType == "server") ? "1.3.6.1.5.5.7.3.1" : "1.3.6.1.5.5.7.3.2"));
+                        certGen.AddExtension(X509Extensions.ExtendedKeyUsage.Id, true, new ExtendedKeyUsage(eku));
+
+                        // KeyUsage
+                        certGen.AddExtension(X509Extensions.KeyUsage.Id, true,
+                            new KeyUsage(KeyUsage.DigitalSignature | KeyUsage.KeyEncipherment | KeyUsage.NonRepudiation));
+
+                        // BasicConstraints
+                        certGen.AddExtension(X509Extensions.BasicConstraints.Id, true, new BasicConstraints(false));
+
+                        // Authority Key Identifier - compute from CA cert directly via SHA1
+                        byte[] pubKeyDer = _caCertificate.GetPublicKey();
+                        byte[] ski;
+                        using (SHA1 sha1 = SHA1.Create()) { ski = sha1.ComputeHash(pubKeyDer); }
+
+                        // AKI = SHA1 hash of CA public key (simpler, no ASN.1 parsing)
+                        X509Extension akiExt = CreateAuthorityKeyIdentifier(ski);
+                        if (akiExt != null)
+                            certGen.AddExtension(X509Extensions.AuthorityKeyIdentifier.Id, false, akiExt);
+
+                        // Sign
+                        var sigFact = new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory(
+                            "SHA256WITHRSA", _caPrivateKey, random);
+                        BCX509 bcCert = certGen.Generate(sigFact);
+
+                        byte[] certDer = bcCert.GetEncoded();
+                        byte[] caCertDer = _caCertificate.Export(X509ContentType.Cert);
+
+                        string serialHex = serialNum.ToString(16).ToUpperInvariant().PadLeft(16, '0');
+
+                        if (!string.IsNullOrWhiteSpace(request.RequestId))
+                            _issuedCertificates.TryAdd(request.RequestId, notAfter);
+
+                        return CertificateResponseDto.CreateSuccess(
+                            certDer, caCertDer, serialHex, notAfter.ToString("o"), request.RequestId);
+                    }
+                    catch (Exception ex)
+                    {
+                        _log?.Log("CA: Signing failed: " + ex.Message);
+                        return CertificateResponseDto.CreateError("Signing failed: " + ex.Message, request.RequestId);
+                    }
+                }
+            }, ct);
+        }
+
+        public byte[] GetCaCertificateDer()
+        {
+            if (_caCertificate == null) throw new InvalidOperationException("CA not initialized");
+            return _caCertificate.Export(X509ContentType.Cert);
+        }
+
+        /// <summary>
+        /// Create authority key identifier extension without ASN.1 parsing.
+        /// Uses raw SHA1 hash of the CA certificate's public key.
+        /// </summary>
+        private X509Extension CreateAuthorityKeyIdentifier(byte[] subjectKeyIdentifier)
+        {
+            // Authority Key Identifier: 2.5.29.35
+            // Value: SEQUENCE { keyIdentifier [0] IMPLICIT OCTET STRING }
+            byte[] akiValue = EncodeAkiValue(subjectKeyIdentifier);
+            return X509Extension.CreateFromOid("2.5.29.35", akiValue);
+        }
+
+        private static byte[] EncodeAkiValue(byte[] keyId)
+        {
+            // Minimal DER encoding: SEQUENCE { [0] (tag=0x80, length=N, keyId bytes) }
+            using (var ms = new MemoryStream())
+            {
+                // Outer SEQUENCE
+                ms.WriteByte(0x30); // SEQUENCE
+                WriteDerLength(ms, 2 + keyId.Length); // length of contents
+
+                // Context-specific [0] IMPLICIT OCTET STRING
+                ms.WriteByte(0x80); // context tag 0
+                WriteDerLength(ms, keyId.Length);
+                ms.Write(keyId, 0, keyId.Length);
+
+                return ms.ToArray();
+            }
+        }
+
+        private static void WriteDerLength(MemoryStream ms, int length)
+        {
+            if (length < 0x80)
+            {
+                ms.WriteByte((byte)length);
+            }
+            else
+            {
+                byte[] bytes = new byte[4];
+                int count = 0;
+                int temp = length;
+                while (temp > 0)
+                {
+                    bytes[count] = (byte)(temp & 0xFF);
+                    temp >>= 8;
+                    count++;
+                }
+                ms.WriteByte((byte)(0x80 | count));
+                for (int i = count - 1; i >= 0; i--)
+                    ms.WriteByte(bytes[i]);
+            }
+        }
+
+        private void LoadExistingCa()
+        {
+            byte[] certBytes = File.ReadAllBytes(_caCertificatePath);
+            _caCertificate = new X509Certificate2(certBytes);
+
+            byte[] encryptedKey = File.ReadAllBytes(_caPrivateKeyPath);
+            byte[] keyBytes = ProtectedData.Unprotect(encryptedKey, null, DataProtectionScope.CurrentUser);
+            _caPrivateKey = PrivateKeyFactory.CreateKey(keyBytes);
+            Array.Clear(keyBytes, 0, keyBytes.Length);
+        }
+
+        private void GenerateRootCa()
+        {
+            var random = new SecureRandom(new CryptoApiRandomGenerator());
+            var keyGen = new RsaKeyPairGenerator();
+            keyGen.Init(new KeyGenerationParameters(random, 4096));
+            var caKeyPair = keyGen.GenerateKeyPair();
+            _caPrivateKey = caKeyPair.Private;
+
+            var certGen = new X509V3CertificateGenerator();
+            byte[] serialBytes = new byte[8];
+            random.NextBytes(serialBytes);
+            serialBytes[0] &= 0x7F;
+            certGen.SetSerialNumber(new BigInteger(1, serialBytes));
+
+            X509Name subject = new X509Name("CN=FileTransfer Root CA, O=FileTransfer, C=VN");
+            certGen.SetSubjectDN(subject);
+            certGen.SetIssuerDN(subject);
+
+            DateTime notBefore = DateTime.UtcNow;
+            DateTime notAfter = notBefore.Add(CaValidity);
+            certGen.SetNotBefore(notBefore);
+            certGen.SetNotAfter(notAfter);
+            certGen.SetPublicKey(caKeyPair.Public);
+
+            certGen.AddExtension(X509Extensions.BasicConstraints.Id, true, new BasicConstraints(true));
+            certGen.AddExtension(X509Extensions.KeyUsage.Id, true,
+                new KeyUsage(KeyUsage.KeyCertSign | KeyUsage.CrlSign | KeyUsage.DigitalSignature));
+
+            // Subject Key Identifier (compute via SHA1 of public key raw bytes)
+            byte[] pubKeyDer = SubjectPublicKeyInfoFactory.CreateSubjectPublicKeyInfo(caKeyPair.Public).GetDerEncoded();
+            byte[] ski;
+            using (SHA1 sha = SHA1.Create()) { ski = sha.ComputeHash(pubKeyDer); }
+            certGen.AddExtension(X509Extensions.SubjectKeyIdentifier.Id, false,
+                new SubjectKeyIdentifier(ski));
+
+            var sigFact = new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory(
+                "SHA256WITHRSA", caKeyPair.Private, random);
+            BCX509 bcCert = certGen.Generate(sigFact);
+
+            byte[] certDer = bcCert.GetEncoded();
+            _caCertificate = new X509Certificate2(certDer);
+
+            // Save CA cert
+            File.WriteAllBytes(_caCertificatePath, certDer);
+
+            // Save private key (DPAPI encrypted)
+            byte[] privKeyBytes = PrivateKeyInfoFactory.CreatePrivateKeyInfo(caKeyPair.Private).GetDerEncoded();
+            byte[] encryptedKey = ProtectedData.Protect(privKeyBytes, null, DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(_caPrivateKeyPath, encryptedKey);
+            Array.Clear(privKeyBytes, 0, privKeyBytes.Length);
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _caCertificate?.Dispose();
+            GC.SuppressFinalize(this);
+        }
+    }
+
+    public interface ILogService
+    {
+        void Log(string message);
+        void LogError(string message);
+    }
+}

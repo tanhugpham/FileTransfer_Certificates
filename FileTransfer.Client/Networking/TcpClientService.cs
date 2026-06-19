@@ -16,16 +16,26 @@ using System.Threading.Tasks;
 
 namespace FileTransfer.Client.Networking
 {
-    public class TcpClientService
+    /// <summary>
+    /// TCP Client with dynamic mTLS certificate support.
+    /// Certificates are obtained dynamically from the CA server
+    /// instead of pre-generated static PFX files.
+    /// 
+    /// On first run, the client will automatically request a certificate
+    /// from the CA server. On subsequent runs, the cached certificate
+    /// is loaded from secure local storage.
+    /// </summary>
+    public class TcpClientService : IDisposable
     {
         private TcpClient _client;
         private SslStream _sslStream;
 
-        private X509Certificate2 _clientCertificate;
-        private X509Certificate2 _caCertificate;
+        // Certificate Agent for dynamic certificate management
+        private CertificateAgent _certificateAgent;
 
         private string _targetHostname;
-        private bool _disposed = false;
+        private bool _disposed;
+        private bool _certInitialized;
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
 
         public bool IsConnected
@@ -42,37 +52,32 @@ namespace FileTransfer.Client.Networking
             _targetHostname = ip;
 
             _client = new TcpClient();
-
             await _client.ConnectAsync(ip, port);
 
             try
             {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                // Initialize certificate agent if not already done
+                if (!_certInitialized)
+                {
+                    await InitializeCertificateAgentAsync(ip);
+                }
 
-                string clientCertPath = Path.Combine(
-                    baseDir,
-                    ConfigurationManager.AppSettings["ClientCertificatePath"]);
-
-                string caCertPath = Path.Combine(
-                    baseDir,
-                    ConfigurationManager.AppSettings["CACertificatePath"]);
-
-                _clientCertificate = CertificateHelper.LoadClientCertificate(
-                    clientCertPath);
-
-                _caCertificate = CertificateHelper.LoadCACertificate(
-                    caCertPath);
+                // Ensure we have a valid certificate
+                if (!_certificateAgent.HasCertificate)
+                {
+                    await _certificateAgent.EnsureCertificateAsync(
+                        dnsNames: new[] { ip, "localhost" },
+                        ipAddresses: new[] { ip, "127.0.0.1" });
+                }
             }
             catch (Exception ex)
             {
                 Disconnect();
-
                 throw new InvalidOperationException(
-                    "Failed to load client certificate: " + ex.Message);
+                    "Failed to load/obtain client certificate: " + ex.Message);
             }
 
-            NetworkStream networkStream =
-                _client.GetStream();
+            NetworkStream networkStream = _client.GetStream();
 
             _sslStream = new SslStream(
                 networkStream,
@@ -83,24 +88,50 @@ namespace FileTransfer.Client.Networking
             {
                 await _sslStream.AuthenticateAsClientAsync(
                     ip,
-                    new X509CertificateCollection { _clientCertificate },
-                    SslProtocols.Tls12,
+                    new X509CertificateCollection {
+                        _certificateAgent.Certificate
+                    },
+                    SslProtocols.None,
                     checkCertificateRevocation: false);
             }
             catch (AuthenticationException authEx)
             {
                 Disconnect();
-
                 throw new AuthenticationException(
                     "TLS handshake failed: " + authEx.Message);
             }
             catch (Exception ex)
             {
                 Disconnect();
-
                 throw new InvalidOperationException(
                     "TLS connection failed: " + ex.Message);
             }
+        }
+
+        /// <summary>
+        /// Initialize the CertificateAgent for dynamic certificate management.
+        /// </summary>
+        private async Task InitializeCertificateAgentAsync(string serverIp)
+        {
+            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            int caPort = int.TryParse(
+                ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
+
+            string entityName = Environment.MachineName;
+            if (string.IsNullOrWhiteSpace(entityName))
+                entityName = "client-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+
+            string certStoragePath = Path.Combine(
+                AppDomain.CurrentDomain.BaseDirectory, "Certificates");
+
+            _certificateAgent = new CertificateAgent(
+                caHost, caPort,
+                entityName: entityName,
+                entityType: "client",
+                storagePath: certStoragePath);
+
+            await _certificateAgent.InitializeAsync();
+            _certInitialized = true;
         }
 
         /// <summary>
@@ -144,17 +175,8 @@ namespace FileTransfer.Client.Networking
                 _client = null;
             }
 
-            if (_clientCertificate != null)
-            {
-                _clientCertificate.Dispose();
-                _clientCertificate = null;
-            }
-
-            if (_caCertificate != null)
-            {
-                _caCertificate.Dispose();
-                _caCertificate = null;
-            }
+            // DO NOT dispose certificate agent here - it may be reused
+            // CertificateAgent disposal happens in Dispose()
         }
 
         /// <summary>
@@ -179,22 +201,60 @@ namespace FileTransfer.Client.Networking
                     "Server certificate not provided");
             }
 
-            X509Certificate2 cert2 =
-                new X509Certificate2(certificate);
+            X509Certificate2 cert2 = new X509Certificate2(certificate);
+
+            // Use the CA certificate from the certificate agent
+            X509Certificate2 caCert = _certificateAgent?.CaCertificate;
+
+            if (caCert == null)
+            {
+                // Fallback: try loading from the original CA certificate path
+                try
+                {
+                    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                    string caCertPath = Path.Combine(
+                        baseDir,
+                        ConfigurationManager.AppSettings["CACertificatePath"]);
+
+                    if (File.Exists(caCertPath))
+                    {
+                        caCert = CertificateHelper.LoadCACertificate(caCertPath);
+                    }
+                }
+                catch { }
+
+                if (caCert == null)
+                {
+                    throw new AuthenticationException(
+                        "No CA certificate available for validation. " +
+                        "Ensure CA server is running.");
+                }
+            }
 
             CertificateValidation.ValidateCertificateNotExpired(cert2);
-
-            CertificateValidation.ValidateCertificateChain(
-                cert2,
-                _caCertificate);
-
+            CertificateValidation.ValidateCertificateChain(cert2, caCert);
             CertificateValidation.ValidateNotSelfSigned(cert2);
-
-            CertificateValidation.ValidateSubjectName(
-                cert2,
-                _targetHostname);
+            CertificateValidation.ValidateServerEku(cert2);
+            CertificateValidation.ValidateSubjectName(cert2, _targetHostname);
 
             return true;
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _sslStream?.Close();
+            _sslStream = null;
+
+            _client?.Close();
+            _client = null;
+
+            _certificateAgent?.Dispose();
+            _sendLock.Dispose();
+
+            GC.SuppressFinalize(this);
         }
     }
 }

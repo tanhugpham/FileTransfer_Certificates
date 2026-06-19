@@ -54,6 +54,7 @@ namespace FileTransfer.Server.Database
             string connectionString = BuildConnectionString();
 
             options.UseMySql(connectionString,
+                ServerVersion.AutoDetect(connectionString),
                 mysqlOptions =>
                 {
                     mysqlOptions.EnableRetryOnFailure(

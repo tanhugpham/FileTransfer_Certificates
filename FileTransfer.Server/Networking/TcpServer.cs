@@ -24,22 +24,23 @@ using System.Threading.Tasks;
 
 namespace FileTransfer.Server.Networking
 {
-    public class TcpServer
+    /// <summary>
+    /// TCP Server with dynamic mTLS support.
+    /// Certificates are now obtained dynamically from the CA server
+    /// instead of pre-generated static PFX files.
+    /// </summary>
+    public class TcpServer : IDisposable
     {
         private TcpListener _listener;
         private CancellationTokenSource _cts;
 
-        private AuthService _authService =
-            new AuthService();
+        private AuthService _authService = new AuthService();
+        private TransferHistoryService _historyService = new TransferHistoryService();
+        private FileTransferStateService _stateService = new FileTransferStateService();
+        private SharedFileService _sharedFileService = new SharedFileService();
 
-        private TransferHistoryService _historyService =
-            new TransferHistoryService();
-
-        private FileTransferStateService _stateService =
-            new FileTransferStateService();
-
-        private SharedFileService _sharedFileService =
-            new SharedFileService();
+        // Certificate Agent for dynamic certificate management
+        private CertificateAgent _certificateAgent;
 
         private ConcurrentDictionary<string, string> _uploadingFiles =
             new ConcurrentDictionary<string, string>();
@@ -60,6 +61,7 @@ namespace FileTransfer.Server.Networking
         public event Action<string> OnLog;
 
         public bool IsRunning { get; private set; }
+        private bool _disposed;
 
         /// <summary>
         /// Returns a snapshot of online usernames.
@@ -71,7 +73,6 @@ namespace FileTransfer.Server.Networking
 
         /// <summary>
         /// Queues multiple files as a PushOffer for the specified user.
-        /// The next time the client polls, they'll receive the offer (not file data).
         /// </summary>
         public Task<bool> PushFilesToClientAsync(
             string username, string[] filePaths)
@@ -112,10 +113,55 @@ namespace FileTransfer.Server.Networking
             inner.TryAdd(offer.OfferId, offer);
             _activeOffers.TryAdd(offerId, (username, filePaths));
 
-            OnLog?.Invoke("Push offer created for " + username + ": " 
+            OnLog?.Invoke("Push offer created for " + username + ": "
                 + fileList.Count + " files, " + totalSize + " bytes, offerId=" + offerId);
 
             return Task.FromResult(true);
+        }
+
+        /// <summary>
+        /// Initialize the certificate agent and ensure we have a valid certificate.
+        /// Called before StartAsync.
+        /// </summary>
+        public async Task InitializeCertificateAsync(CancellationToken ct = default)
+        {
+            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            int caPort = int.TryParse(
+                ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
+
+            string hostname = GetLocalIpAddress();
+            if (string.IsNullOrWhiteSpace(hostname))
+                hostname = "127.0.0.1";
+
+            OnLog?.Invoke($"Initializing certificate agent (CA: {caHost}:{caPort})...");
+
+            _certificateAgent = new CertificateAgent(
+                caHost, caPort,
+                entityName: hostname,
+                entityType: "server",
+                storagePath: Path.Combine(
+                    AppDomain.CurrentDomain.BaseDirectory, "Certificates"));
+
+            await _certificateAgent.InitializeAsync(ct);
+
+            if (_certificateAgent.HasCertificate)
+            {
+                OnLog?.Invoke("Loaded existing server certificate from local storage");
+            }
+            else
+            {
+                OnLog?.Invoke("No valid certificate found. Requesting from CA...");
+                await _certificateAgent.EnsureCertificateAsync(
+                    dnsNames: new[] { hostname, "localhost" },
+                    ipAddresses: new[] { hostname, "127.0.0.1" },
+                    ct: ct);
+                OnLog?.Invoke("Dynamic certificate obtained successfully from CA");
+            }
+
+            _serverCertificate = _certificateAgent.Certificate;
+            _caCertificate = _certificateAgent.CaCertificate;
+
+            OnLog?.Invoke("Server certificate ready for mTLS");
         }
 
         public async Task StartAsync(int port)
@@ -123,32 +169,80 @@ namespace FileTransfer.Server.Networking
             if (IsRunning)
                 return;
 
-            try
+            // Declare caHost/caPort outside try for catch block access
+            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            int caPort = int.TryParse(
+                ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
+
+            // Retry CA connection with backoff (up to 3 attempts)
+            int maxRetries = 3;
+            int retryDelayMs = 1000;
+            Exception lastException = null;
+
+            for (int retry = 0; retry < maxRetries; retry++)
             {
-                string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                try
+                {
+                    string hostname = GetLocalIpAddress();
+                    if (string.IsNullOrWhiteSpace(hostname))
+                        hostname = "127.0.0.1";
 
-                string serverCertPath = Path.Combine(
-                    baseDir,
-                    ConfigurationManager.AppSettings["ServerCertificatePath"]);
+                    OnLog?.Invoke($"Initializing certificate agent (attempt {retry + 1}/{maxRetries}, CA: {caHost}:{caPort})...");
 
-                string caCertPath = Path.Combine(
-                    baseDir,
-                    ConfigurationManager.AppSettings["CACertificatePath"]);
+                    _certificateAgent = new CertificateAgent(
+                        caHost, caPort,
+                        entityName: hostname,
+                        entityType: "server",
+                        storagePath: Path.Combine(
+                            AppDomain.CurrentDomain.BaseDirectory, "Certificates"));
 
-                _serverCertificate = CertificateHelper.LoadServerCertificate(
-                    serverCertPath);
+                    await _certificateAgent.InitializeAsync();
 
-                _caCertificate = CertificateHelper.LoadCACertificate(
-                    caCertPath);
+                    if (_certificateAgent.HasCertificate)
+                    {
+                        OnLog?.Invoke("Loaded existing server certificate from local storage");
+                    }
+                    else
+                    {
+                        OnLog?.Invoke("No valid certificate found. Requesting from CA...");
+                        await _certificateAgent.EnsureCertificateAsync(
+                            dnsNames: new[] { hostname, "localhost" },
+                            ipAddresses: new[] { hostname, "127.0.0.1" });
+                        OnLog?.Invoke("Dynamic certificate obtained successfully from CA");
+                    }
 
-                OnLog?.Invoke("Server certificate loaded successfully");
+                    _serverCertificate = _certificateAgent.Certificate;
+                    _caCertificate = _certificateAgent.CaCertificate;
+
+                    OnLog?.Invoke("Server certificate ready for mTLS");
+                    lastException = null;
+                    break; // Success - exit retry loop
+                }
+                catch (Exception ex)
+                {
+                    lastException = ex;
+                    OnLog?.Invoke($"Failed to obtain server certificate (attempt {retry + 1}/{maxRetries}): {ex.Message}");
+
+                    if (retry < maxRetries - 1)
+                    {
+                        int delay = retryDelayMs * (retry + 1);
+                        OnLog?.Invoke($"Retrying in {delay}ms...");
+                        await Task.Delay(delay);
+                    }
+                }
             }
-            catch (Exception ex)
-            {
-                OnLog?.Invoke(
-                    "Failed to load server certificate: " + ex.Message);
 
-                throw;
+            if (lastException != null)
+            {
+                throw new InvalidOperationException(
+                    "Cannot start server: No dynamic certificate available after " + maxRetries + " attempts. " +
+                    "Ensure CA server is running at " + caHost + ":" + caPort + " " +
+                    "BEFORE starting FileTransfer Server.\n\n" +
+                    "Correct startup order:\n" +
+                    "  1. FileTransfer.CA.exe (CA Server)\n" +
+                    "  2. FileTransfer.Server.exe (File Server)\n" +
+                    "  3. FileTransfer.Client.exe\n\n" +
+                    "Last error: " + lastException.Message);
             }
 
             _cts = new CancellationTokenSource();
@@ -208,12 +302,10 @@ namespace FileTransfer.Server.Networking
             {
                 if (client.Client.RemoteEndPoint is IPEndPoint endPoint)
                 {
-                    clientIp =
-                        endPoint.Address.ToString();
+                    clientIp = endPoint.Address.ToString();
                 }
 
-                NetworkStream networkStream =
-                    client.GetStream();
+                NetworkStream networkStream = client.GetStream();
 
                 sslStream = new SslStream(
                     networkStream,
@@ -225,28 +317,20 @@ namespace FileTransfer.Server.Networking
                     await sslStream.AuthenticateAsServerAsync(
                         _serverCertificate,
                         clientCertificateRequired: true,
-                        enabledSslProtocols: System.Security.Authentication.SslProtocols.Tls12,
+                        enabledSslProtocols: SslProtocols.None,
                         checkCertificateRevocation: false);
 
-                    OnLog?.Invoke(
-                        "TLS handshake completed: "
-                        + clientIp);
+                    OnLog?.Invoke("TLS handshake completed: " + clientIp);
                 }
                 catch (AuthenticationException authEx)
                 {
-                    OnLog?.Invoke(
-                        "TLS handshake failed for "
-                        + clientIp
-                        + ": "
-                        + authEx.Message);
-
+                    OnLog?.Invoke("TLS handshake failed for " + clientIp + ": " + authEx.Message);
                     return;
                 }
 
                 while (client.Connected)
                 {
-                    string json =
-                        await TcpMessageHelper.ReadStringAsync(sslStream);
+                    string json = await TcpMessageHelper.ReadStringAsync(sslStream);
 
                     BaseResponseDto responseDto;
 
@@ -263,22 +347,15 @@ namespace FileTransfer.Server.Networking
                     }
                     catch (Exception ex)
                     {
-                        responseDto =
-                            new BaseResponseDto
-                            {
-                                Success = false,
-                                Message =
-                                    "Server parse/process error: "
-                                    + ex.Message
-                            };
+                        responseDto = new BaseResponseDto
+                        {
+                            Success = false,
+                            Message = "Server parse/process error: " + ex.Message
+                        };
                     }
 
-                    string responseJson =
-                        JsonHelper.Serialize(responseDto);
-
-                    await TcpMessageHelper.SendStringAsync(
-                        sslStream,
-                        responseJson);
+                    string responseJson = JsonHelper.Serialize(responseDto);
+                    await TcpMessageHelper.SendStringAsync(sslStream, responseJson);
                 }
             }
             catch (Exception ex)
@@ -292,12 +369,7 @@ namespace FileTransfer.Server.Networking
                     _clientUsers.TryRemove(client, out _);
                 }
 
-                if (sslStream != null)
-                {
-                    sslStream.Close();
-                    sslStream = null;
-                }
-
+                sslStream?.Close();
                 client.Close();
 
                 OnLog?.Invoke("Client disconnected: " + clientIp);
@@ -312,37 +384,27 @@ namespace FileTransfer.Server.Networking
         {
             if (certificate == null)
             {
-                OnLog?.Invoke(
-                    "Client certificate required but not provided");
-
+                OnLog?.Invoke("Client certificate required but not provided");
                 return false;
             }
 
-            X509Certificate2 cert2 =
-                new X509Certificate2(certificate);
+            X509Certificate2 cert2 = new X509Certificate2(certificate);
 
             try
             {
+                // Production-grade validation using CertificateValidation
                 CertificateValidation.ValidateCertificateNotExpired(cert2);
-
-                CertificateValidation.ValidateCertificateChain(
-                    cert2,
-                    _caCertificate);
-
+                CertificateValidation.ValidateCertificateChain(cert2, _caCertificate);
                 CertificateValidation.ValidateNotSelfSigned(cert2);
+                // Validate EKU - client certificate must have clientAuth
+                CertificateValidation.ValidateClientEku(cert2);
 
-                OnLog?.Invoke(
-                    "Client certificate validated: "
-                    + cert2.Subject);
-
+                OnLog?.Invoke("Client certificate validated: " + cert2.Subject);
                 return true;
             }
             catch (Exception ex)
             {
-                OnLog?.Invoke(
-                    "Client certificate validation failed: "
-                    + ex.Message);
-
+                OnLog?.Invoke("Client certificate validation failed: " + ex.Message);
                 return false;
             }
         }
@@ -358,34 +420,26 @@ namespace FileTransfer.Server.Networking
                     return await HandleRegisterAsync(networkMessage);
 
                 case MessageType.Login:
-                    return await HandleLoginAsync(
-                        networkMessage,
-                        client,
-                        clientIp);
+                    return await HandleLoginAsync(networkMessage, client, clientIp);
 
                 case MessageType.FileStart:
-                    return HandleFileStart(
-                        networkMessage,
-                        client);
+                    return HandleFileStart(networkMessage, client);
 
                 case MessageType.FileChunk:
                     return HandleFileChunk(networkMessage);
 
                 case MessageType.FileComplete:
-                    return HandleFileComplete(
-                        networkMessage,
-                        client);
+                    return HandleFileComplete(networkMessage, client);
 
                 case MessageType.GetFileList:
                     return HandleGetFileList(client);
 
                 case MessageType.DownloadFile:
-                    return HandleDownloadFile(
-                        networkMessage,
-                        client);
+                    return HandleDownloadFile(networkMessage, client);
 
                 case MessageType.ResumeCheck:
                     return HandleResumeCheck(networkMessage);
+
                 case MessageType.CreateShareCode:
                     return HandleCreateShareCode(networkMessage, client);
 
@@ -413,6 +467,8 @@ namespace FileTransfer.Server.Networking
             }
         }
 
+        // ──────────────── HANDLER METHODS ────────────────
+
         private async Task<BaseResponseDto> HandleRegisterAsync(
             NetworkMessage networkMessage)
         {
@@ -420,13 +476,9 @@ namespace FileTransfer.Server.Networking
                 JsonHelper.Deserialize<RegisterRequestDto>(
                     networkMessage.JsonBody);
 
-            OnLog?.Invoke(
-                "Register request: "
-                + registerDto.Username);
-
+            OnLog?.Invoke("Register request: " + registerDto.Username);
             return await _authService.RegisterAsync(
-                registerDto.Username,
-                registerDto.Password);
+                registerDto.Username, registerDto.Password);
         }
 
         private async Task<BaseResponseDto> HandleLoginAsync(
@@ -438,24 +490,16 @@ namespace FileTransfer.Server.Networking
                 JsonHelper.Deserialize<LoginRequestDto>(
                     networkMessage.JsonBody);
 
-            OnLog?.Invoke(
-                "Login request: "
-                + loginDto.Username);
+            OnLog?.Invoke("Login request: " + loginDto.Username);
 
             BaseResponseDto response =
                 await _authService.LoginAsync(
-                    loginDto.Username,
-                    loginDto.Password,
-                    clientIp);
+                    loginDto.Username, loginDto.Password, clientIp);
 
             if (response.Success)
             {
-                _clientUsers[client] =
-                    loginDto.Username;
-
-                OnLog?.Invoke(
-                    "User session saved: "
-                    + loginDto.Username);
+                _clientUsers[client] = loginDto.Username;
+                OnLog?.Invoke("User session saved: " + loginDto.Username);
             }
 
             return response;
@@ -469,36 +513,19 @@ namespace FileTransfer.Server.Networking
                 JsonHelper.Deserialize<FileStartRequestDto>(
                     networkMessage.JsonBody);
 
-            string username =
-                GetCurrentUsername(client);
-
-            string storageFolder =
-                GetUserStorageFolder(username);
-
-            string safeFileName =
-                Path.GetFileName(startDto.FileName);
-
-            string savePath =
-                Path.Combine(storageFolder, safeFileName);
+            string username = GetCurrentUsername(client);
+            string storageFolder = GetUserStorageFolder(username);
+            string safeFileName = Path.GetFileName(startDto.FileName);
+            string savePath = Path.Combine(storageFolder, safeFileName);
 
             File.WriteAllBytes(savePath, new byte[0]);
-
-            _uploadingFiles[startDto.FileId] =
-                savePath;
+            _uploadingFiles[startDto.FileId] = savePath;
 
             _stateService.SaveProgressAsync(
-                startDto.FileId,
-                safeFileName,
-                startDto.TotalBytes,
-                0,
-                -1,
-                false).Wait();
+                startDto.FileId, safeFileName,
+                startDto.TotalBytes, 0, -1, false).Wait();
 
-            OnLog?.Invoke(
-                "File start: "
-                + username
-                + "/"
-                + safeFileName);
+            OnLog?.Invoke("File start: " + username + "/" + safeFileName);
 
             return new BaseResponseDto
             {
@@ -507,8 +534,7 @@ namespace FileTransfer.Server.Networking
             };
         }
 
-        private BaseResponseDto HandleFileChunk(
-            NetworkMessage networkMessage)
+        private BaseResponseDto HandleFileChunk(NetworkMessage networkMessage)
         {
             FileChunkDto chunkDto =
                 JsonHelper.Deserialize<FileChunkDto>(
@@ -520,74 +546,35 @@ namespace FileTransfer.Server.Networking
                     _stateService.GetByFileId(chunkDto.FileId);
 
                 if (state == null)
-                {
-                    return new BaseResponseDto
-                    {
-                        Success = false,
-                        Message = "FileId not found"
-                    };
-                }
+                    return new BaseResponseDto { Success = false, Message = "FileId not found" };
 
                 string restoredPath =
-                    FindFilePathByName(
-                        Path.GetFileName(state.FileName));
+                    FindFilePathByName(Path.GetFileName(state.FileName));
 
                 if (string.IsNullOrWhiteSpace(restoredPath))
-                {
-                    return new BaseResponseDto
-                    {
-                        Success = false,
-                        Message = "Cannot restore upload file path"
-                    };
-                }
+                    return new BaseResponseDto { Success = false, Message = "Cannot restore upload file path" };
 
-                _uploadingFiles[chunkDto.FileId] =
-                    restoredPath;
-
-                OnLog?.Invoke(
-                    "Restored upload path: "
-                    + restoredPath);
+                _uploadingFiles[chunkDto.FileId] = restoredPath;
+                OnLog?.Invoke("Restored upload path: " + restoredPath);
             }
 
-            string savePath =
-                _uploadingFiles[chunkDto.FileId];
+            string savePath = _uploadingFiles[chunkDto.FileId];
 
-            using (FileStream fs =
-                new FileStream(
-                    savePath,
-                    FileMode.Append,
-                    FileAccess.Write))
+            using (FileStream fs = new FileStream(savePath, FileMode.Append, FileAccess.Write))
             {
-                byte[] decryptedChunk =
-                    AesEncryptionHelper.Decrypt(
-                        chunkDto.ChunkData);
-
-                fs.Write(
-                    decryptedChunk,
-                    0,
-                    decryptedChunk.Length);
+                byte[] decryptedChunk = AesEncryptionHelper.Decrypt(chunkDto.ChunkData);
+                fs.Write(decryptedChunk, 0, decryptedChunk.Length);
             }
 
-            FileInfo info =
-                new FileInfo(savePath);
+            FileInfo info = new FileInfo(savePath);
 
             _stateService.SaveProgressAsync(
-                chunkDto.FileId,
-                Path.GetFileName(savePath),
-                info.Length,
-                info.Length,
-                chunkDto.ChunkIndex,
-                false).Wait();
+                chunkDto.FileId, Path.GetFileName(savePath),
+                info.Length, info.Length, chunkDto.ChunkIndex, false).Wait();
 
-            OnLog?.Invoke(
-                "Chunk received: "
-                + chunkDto.ChunkIndex);
+            OnLog?.Invoke("Chunk received: " + chunkDto.ChunkIndex);
 
-            return new BaseResponseDto
-            {
-                Success = true,
-                Message = "Chunk OK"
-            };
+            return new BaseResponseDto { Success = true, Message = "Chunk OK" };
         }
 
         private BaseResponseDto HandleFileComplete(
@@ -598,60 +585,29 @@ namespace FileTransfer.Server.Networking
                 JsonHelper.Deserialize<FileCompleteDto>(
                     networkMessage.JsonBody);
 
-            string username =
-                GetCurrentUsername(client);
-
-            string safeFileName =
-                Path.GetFileName(completeDto.FileName);
+            string username = GetCurrentUsername(client);
+            string safeFileName = Path.GetFileName(completeDto.FileName);
 
             string completePath;
-
             if (_uploadingFiles.ContainsKey(completeDto.FileId))
-            {
-                completePath =
-                    _uploadingFiles[completeDto.FileId];
-            }
+                completePath = _uploadingFiles[completeDto.FileId];
             else
-            {
-                completePath =
-                    Path.Combine(
-                        GetUserStorageFolder(username),
-                        safeFileName);
-            }
+                completePath = Path.Combine(GetUserStorageFolder(username), safeFileName);
 
             long completeSize = 0;
-
             if (File.Exists(completePath))
-            {
-                completeSize =
-                    new FileInfo(completePath).Length;
-            }
+                completeSize = new FileInfo(completePath).Length;
 
             _stateService.SaveProgressAsync(
-                completeDto.FileId,
-                safeFileName,
-                completeSize,
-                completeSize,
-                -1,
-                true).Wait();
+                completeDto.FileId, safeFileName,
+                completeSize, completeSize, -1, true).Wait();
 
             _historyService.SaveAsync(
-                username,
-                safeFileName,
-                completeSize,
-                "Upload",
-                "Success").Wait();
+                username, safeFileName, completeSize, "Upload", "Success").Wait();
 
-            OnLog?.Invoke(
-                "File upload complete: "
-                + username
-                + "/"
-                + safeFileName);
+            OnLog?.Invoke("File upload complete: " + username + "/" + safeFileName);
 
-            if (_uploadingFiles.ContainsKey(completeDto.FileId))
-            {
-                _uploadingFiles.TryRemove(completeDto.FileId, out _);
-            }
+            _uploadingFiles.TryRemove(completeDto.FileId, out _);
 
             return new BaseResponseDto
             {
@@ -660,34 +616,19 @@ namespace FileTransfer.Server.Networking
             };
         }
 
-        private BaseResponseDto HandleGetFileList(
-            TcpClient client)
+        private BaseResponseDto HandleGetFileList(TcpClient client)
         {
-            string username =
-                GetCurrentUsername(client);
+            string username = GetCurrentUsername(client);
+            string storageFolder = GetUserStorageFolder(username);
 
-            string storageFolder =
-                GetUserStorageFolder(username);
-
-            List<FileInfoDto> files =
-                new List<FileInfoDto>();
-
+            List<FileInfoDto> files = new List<FileInfoDto>();
             foreach (string filePath in Directory.GetFiles(storageFolder))
             {
-                FileInfo info =
-                    new FileInfo(filePath);
-
-                files.Add(
-                    new FileInfoDto
-                    {
-                        FileName = info.Name,
-                        FileSize = info.Length
-                    });
+                FileInfo info = new FileInfo(filePath);
+                files.Add(new FileInfoDto { FileName = info.Name, FileSize = info.Length });
             }
 
-            OnLog?.Invoke(
-                "File list requested by: "
-                + username);
+            OnLog?.Invoke("File list requested by: " + username);
 
             return new FileListResponseDto
             {
@@ -705,45 +646,25 @@ namespace FileTransfer.Server.Networking
                 JsonHelper.Deserialize<DownloadFileRequestDto>(
                     networkMessage.JsonBody);
 
-            string username =
-                GetCurrentUsername(client);
-
-            string storageFolder =
-                GetUserStorageFolder(username);
-
-            string safeFileName =
-                Path.GetFileName(request.FileName);
-
-            string filePath =
-                Path.Combine(storageFolder, safeFileName);
+            string username = GetCurrentUsername(client);
+            string storageFolder = GetUserStorageFolder(username);
+            string safeFileName = Path.GetFileName(request.FileName);
+            string filePath = Path.Combine(storageFolder, safeFileName);
 
             if (!File.Exists(filePath))
-            {
                 return new BaseResponseDto
                 {
                     Success = false,
                     Message = "File không tồn tại hoặc bạn không có quyền tải file này"
                 };
-            }
 
-            byte[] fileData =
-                File.ReadAllBytes(filePath);
-
-            long fileSize =
-                new FileInfo(filePath).Length;
+            byte[] fileData = File.ReadAllBytes(filePath);
+            long fileSize = new FileInfo(filePath).Length;
 
             _historyService.SaveAsync(
-                username,
-                safeFileName,
-                fileSize,
-                "Download",
-                "Success").Wait();
+                username, safeFileName, fileSize, "Download", "Success").Wait();
 
-            OnLog?.Invoke(
-                "Download requested: "
-                + username
-                + "/"
-                + safeFileName);
+            OnLog?.Invoke("Download requested: " + username + "/" + safeFileName);
 
             return new DownloadFileResponseDto
             {
@@ -755,46 +676,25 @@ namespace FileTransfer.Server.Networking
         }
 
         private BaseResponseDto HandleCreateShareCode(
-    NetworkMessage networkMessage,
-    TcpClient client)
+            NetworkMessage networkMessage,
+            TcpClient client)
         {
             CreateShareCodeRequestDto request =
                 JsonHelper.Deserialize<CreateShareCodeRequestDto>(
                     networkMessage.JsonBody);
 
-            string ownerUsername =
-                GetCurrentUsername(client);
-
-            string safeFileName =
-                Path.GetFileName(request.FileName);
-
-            string ownerFolder =
-                GetUserStorageFolder(ownerUsername);
-
-            string filePath =
-                Path.Combine(ownerFolder, safeFileName);
+            string ownerUsername = GetCurrentUsername(client);
+            string safeFileName = Path.GetFileName(request.FileName);
+            string ownerFolder = GetUserStorageFolder(ownerUsername);
+            string filePath = Path.Combine(ownerFolder, safeFileName);
 
             if (!File.Exists(filePath))
-            {
-                return new BaseResponseDto
-                {
-                    Success = false,
-                    Message = "File không tồn tại trong tài khoản của bạn"
-                };
-            }
+                return new BaseResponseDto { Success = false, Message = "File không tồn tại trong tài khoản của bạn" };
 
-            string shareCode =
-                _sharedFileService.CreateShareCodeAsync(
-                    ownerUsername,
-                    safeFileName,
-                    request.AllowedUsername).Result;
+            string shareCode = _sharedFileService.CreateShareCodeAsync(
+                ownerUsername, safeFileName, request.AllowedUsername).Result;
 
-            OnLog?.Invoke(
-                ownerUsername
-                + " created share code for "
-                + safeFileName
-                + ": "
-                + shareCode);
+            OnLog?.Invoke(ownerUsername + " created share code for " + safeFileName + ": " + shareCode);
 
             return new CreateShareCodeResponseDto
             {
@@ -805,75 +705,37 @@ namespace FileTransfer.Server.Networking
         }
 
         private BaseResponseDto HandleDownloadSharedFile(
-    NetworkMessage networkMessage,
-    TcpClient client)
+            NetworkMessage networkMessage,
+            TcpClient client)
         {
             DownloadSharedFileRequestDto request =
                 JsonHelper.Deserialize<DownloadSharedFileRequestDto>(
                     networkMessage.JsonBody);
 
-            string currentUsername =
-                GetCurrentUsername(client);
-
-            SharedFile sharedFile =
-                _sharedFileService.GetByShareCode(request.ShareCode);
+            string currentUsername = GetCurrentUsername(client);
+            SharedFile sharedFile = _sharedFileService.GetByShareCode(request.ShareCode);
 
             if (sharedFile == null)
-            {
-                return new BaseResponseDto
-                {
-                    Success = false,
-                    Message = "Mã chia sẻ không hợp lệ hoặc đã bị khóa"
-                };
-            }
+                return new BaseResponseDto { Success = false, Message = "Mã chia sẻ không hợp lệ hoặc đã bị khóa" };
 
             if (!string.IsNullOrWhiteSpace(sharedFile.AllowedUsername) &&
                 sharedFile.AllowedUsername != currentUsername)
-            {
-                return new BaseResponseDto
-                {
-                    Success = false,
-                    Message = "Bạn không có quyền tải file này"
-                };
-            }
+                return new BaseResponseDto { Success = false, Message = "Bạn không có quyền tải file này" };
 
-            string ownerFolder =
-                GetUserStorageFolder(sharedFile.OwnerUsername);
-
-            string safeFileName =
-                Path.GetFileName(sharedFile.FileName);
-
-            string filePath =
-                Path.Combine(ownerFolder, safeFileName);
+            string ownerFolder = GetUserStorageFolder(sharedFile.OwnerUsername);
+            string safeFileName = Path.GetFileName(sharedFile.FileName);
+            string filePath = Path.Combine(ownerFolder, safeFileName);
 
             if (!File.Exists(filePath))
-            {
-                return new BaseResponseDto
-                {
-                    Success = false,
-                    Message = "File chia sẻ không còn tồn tại trên server"
-                };
-            }
+                return new BaseResponseDto { Success = false, Message = "File chia sẻ không còn tồn tại trên server" };
 
-            byte[] fileData =
-                File.ReadAllBytes(filePath);
-
-            long fileSize =
-                new FileInfo(filePath).Length;
+            byte[] fileData = File.ReadAllBytes(filePath);
+            long fileSize = new FileInfo(filePath).Length;
 
             _historyService.SaveAsync(
-                currentUsername,
-                safeFileName,
-                fileSize,
-                "DownloadShared",
-                "Success").Wait();
+                currentUsername, safeFileName, fileSize, "DownloadShared", "Success").Wait();
 
-            OnLog?.Invoke(
-                currentUsername
-                + " downloaded shared file from "
-                + sharedFile.OwnerUsername
-                + ": "
-                + safeFileName);
+            OnLog?.Invoke(currentUsername + " downloaded shared file from " + sharedFile.OwnerUsername + ": " + safeFileName);
 
             return new DownloadFileResponseDto
             {
@@ -884,18 +746,15 @@ namespace FileTransfer.Server.Networking
             };
         }
 
-        private BaseResponseDto HandleResumeCheck(
-            NetworkMessage networkMessage)
+        private BaseResponseDto HandleResumeCheck(NetworkMessage networkMessage)
         {
             ResumeCheckRequestDto request =
                 JsonHelper.Deserialize<ResumeCheckRequestDto>(
                     networkMessage.JsonBody);
 
-            FileTransferState state =
-                _stateService.GetByFileId(request.FileId);
+            FileTransferState state = _stateService.GetByFileId(request.FileId);
 
             if (state == null)
-            {
                 return new ResumeCheckResponseDto
                 {
                     Success = true,
@@ -904,7 +763,6 @@ namespace FileTransfer.Server.Networking
                     BytesReceived = 0,
                     IsCompleted = false
                 };
-            }
 
             return new ResumeCheckResponseDto
             {
@@ -923,7 +781,6 @@ namespace FileTransfer.Server.Networking
             if (string.IsNullOrWhiteSpace(username) || username == "Unknown")
                 return new BaseResponseDto { Success = false, Message = "Not authenticated" };
 
-            // Return ALL pending offers for this user
             if (_pendingOffers.TryGetValue(username, out var inner) && inner.Count > 0)
             {
                 var allOffers = inner.Values.ToList();
@@ -950,14 +807,12 @@ namespace FileTransfer.Server.Networking
             {
                 if (inner.TryRemove(offerId, out ServerPushOfferDto offer))
                 {
-                    // Clean up inner dict if empty
                     if (inner.IsEmpty)
                         _pendingOffers.TryRemove(username, out _);
 
                     offer.Status = "Accepted";
                     OnLog?.Invoke("Push offer accepted by " + username + ": " + offerId);
 
-                    // Deliver actual file data now
                     if (_activeOffers.TryRemove(offerId, out var entry))
                     {
                         var allFileData = new List<ServerPushFileDto>();
@@ -1016,16 +871,12 @@ namespace FileTransfer.Server.Networking
 
             if (username != "Unknown")
             {
-                if (_clientUsers.ContainsKey(client))
-                {
-                    _clientUsers.TryRemove(client, out _);
-                }
+                _clientUsers.TryRemove(client, out _);
 
                 _pendingOffers.TryRemove(username, out var removedOffers);
                 if (removedOffers != null)
                     OnLog?.Invoke("Cleaned " + removedOffers.Count + " pending offers for: " + username);
 
-                // Remove all active offers for this user (snapshot then remove)
                 var activeKeys = _activeOffers.Keys.ToList();
                 int cleaned = 0;
                 foreach (var k in activeKeys)
@@ -1041,27 +892,16 @@ namespace FileTransfer.Server.Networking
 
                 OnLog?.Invoke("User logged out: " + username);
 
-                return new BaseResponseDto
-                {
-                    Success = true,
-                    Message = "Logged out successfully"
-                };
+                return new BaseResponseDto { Success = true, Message = "Logged out successfully" };
             }
 
-            return new BaseResponseDto
-            {
-                Success = true,
-                Message = "No active session"
-            };
+            return new BaseResponseDto { Success = true, Message = "No active session" };
         }
 
         private string GetCurrentUsername(TcpClient client)
         {
-            if (client != null &&
-                _clientUsers.ContainsKey(client))
-            {
+            if (client != null && _clientUsers.ContainsKey(client))
                 return _clientUsers[client];
-            }
 
             return "Unknown";
         }
@@ -1071,57 +911,57 @@ namespace FileTransfer.Server.Networking
             string projectFolder =
                 Directory.GetParent(
                     AppDomain.CurrentDomain.BaseDirectory)
-                    .Parent
-                    .Parent
-                    .FullName;
+                    .Parent.Parent.FullName;
 
-            string storageFolder =
-                Path.Combine(projectFolder, "Storage");
-
+            string storageFolder = Path.Combine(projectFolder, "Storage");
             if (!Directory.Exists(storageFolder))
-            {
                 Directory.CreateDirectory(storageFolder);
-            }
 
             return storageFolder;
         }
 
         private string GetUserStorageFolder(string username)
         {
-            string safeUsername =
-                Path.GetFileName(username);
-
-            string rootFolder =
-                GetStorageFolder();
-
-            string userFolder =
-                Path.Combine(rootFolder, safeUsername);
+            string safeUsername = Path.GetFileName(username);
+            string rootFolder = GetStorageFolder();
+            string userFolder = Path.Combine(rootFolder, safeUsername);
 
             if (!Directory.Exists(userFolder))
-            {
                 Directory.CreateDirectory(userFolder);
-            }
 
             return userFolder;
         }
 
         private string FindFilePathByName(string fileName)
         {
-            string rootFolder =
-                GetStorageFolder();
-
-            string safeFileName =
-                Path.GetFileName(fileName);
+            string rootFolder = GetStorageFolder();
+            string safeFileName = Path.GetFileName(fileName);
 
             foreach (string filePath in Directory.GetFiles(
-                rootFolder,
-                safeFileName,
-                SearchOption.AllDirectories))
+                rootFolder, safeFileName, SearchOption.AllDirectories))
             {
                 return filePath;
             }
 
             return null;
+        }
+
+        private static string GetLocalIpAddress()
+        {
+            var host = System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName());
+            var ip = host.AddressList.FirstOrDefault(x => x.AddressFamily == AddressFamily.InterNetwork);
+            return ip?.ToString() ?? "127.0.0.1";
+        }
+
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+
+            _certificateAgent?.Dispose();
+            _serverCertificate?.Dispose();
+
+            GC.SuppressFinalize(this);
         }
     }
 }
