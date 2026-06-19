@@ -2,4 +2,4 @@ authorityKeyIdentifier=keyid,issuer
 basicConstraints=CA:FALSE
 keyUsage=digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=IP:127.0.0.1,DNS:localhost,IP:192.168.98.1,IP:192.168.198.1,IP:192.168.210.1,IP:192.168.168.1,IP:10.0.0.1,IP:192.168.1.1,IP:192.168.10.1,IP:10.76.52.126,DNS:DESKTOP-FQ6M9H6
+subjectAltName=IP:127.0.0.1,DNS:localhost,IP:26.81.154.55,IP:192.168.98.1,IP:192.168.198.1,IP:192.168.210.1,IP:192.168.168.1,IP:10.0.0.1,IP:192.168.1.1,IP:192.168.10.1,IP:192.168.100.196,DNS:DESKTOP-FQ6M9H6
