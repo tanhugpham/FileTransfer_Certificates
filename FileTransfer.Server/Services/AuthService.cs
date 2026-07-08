@@ -3,6 +3,8 @@ using FileTransfer.Server.Entities;
 using FileTransfer.Shared.Responses;
 using Microsoft.EntityFrameworkCore;
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 
 namespace FileTransfer.Server.Services
@@ -42,6 +44,17 @@ namespace FileTransfer.Server.Services
                     Success = true,
                     Message = "Đăng ký thành công"
                 };
+            }
+        }
+
+        public async Task<List<string>> GetAllUsernamesAsync()
+        {
+            using (var db = new AppDbContext())
+            {
+                return await db.Users
+                    .Select(u => u.Username)
+                    .OrderBy(u => u)
+                    .ToListAsync();
             }
         }
 

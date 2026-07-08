@@ -113,7 +113,10 @@ namespace FileTransfer.Client.Networking
         /// </summary>
         private async Task InitializeCertificateAgentAsync(string serverIp)
         {
-            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            // CA always runs on the same machine as the FileTransfer Server.
+            // So CA host = Server IP (auto-detected, no config needed).
+            // CA port can be overridden via App.config, defaults to 9443.
+            string caHost = serverIp;
             int caPort = int.TryParse(
                 ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
 

@@ -59,6 +59,7 @@ namespace FileTransfer.Server.Networking
         private X509Certificate2 _caCertificate;
 
         public event Action<string> OnLog;
+        public event Action<string> OnCALog;
 
         public bool IsRunning { get; private set; }
         private bool _disposed;
@@ -125,7 +126,12 @@ namespace FileTransfer.Server.Networking
         /// </summary>
         public async Task InitializeCertificateAsync(CancellationToken ct = default)
         {
-            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            string caHost = ConfigurationManager.AppSettings["CAHost"];
+            if (string.IsNullOrWhiteSpace(caHost))
+                caHost = GetLocalIpAddress();
+            if (string.IsNullOrWhiteSpace(caHost))
+                caHost = "127.0.0.1";
+
             int caPort = int.TryParse(
                 ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
 
@@ -133,6 +139,9 @@ namespace FileTransfer.Server.Networking
             if (string.IsNullOrWhiteSpace(hostname))
                 hostname = "127.0.0.1";
 
+            OnCALog?.Invoke($"═══ CA Certificate Exchange Initiated ═══");
+            OnCALog?.Invoke($"CA Server target: {caHost}:{caPort}");
+            OnCALog?.Invoke($"Server identity: {hostname} (entityType: server)");
             OnLog?.Invoke($"Initializing certificate agent (CA: {caHost}:{caPort})...");
 
             _certificateAgent = new CertificateAgent(
@@ -146,21 +155,32 @@ namespace FileTransfer.Server.Networking
 
             if (_certificateAgent.HasCertificate)
             {
+                OnCALog?.Invoke($"Certificate cache VALID — using existing cert (thumbprint: {_certificateAgent.Certificate.Thumbprint})");
                 OnLog?.Invoke("Loaded existing server certificate from local storage");
             }
             else
             {
+                OnCALog?.Invoke("No valid cached certificate found");
+                OnCALog?.Invoke($"Generating RSA 2048 key pair...");
+                OnCALog?.Invoke($"Building Certificate Signing Request (CSR)...");
                 OnLog?.Invoke("No valid certificate found. Requesting from CA...");
+                OnCALog?.Invoke($"──► Sending CSR to CA at {caHost}:{caPort}...");
                 await _certificateAgent.EnsureCertificateAsync(
                     dnsNames: new[] { hostname, "localhost" },
                     ipAddresses: new[] { hostname, "127.0.0.1" },
                     ct: ct);
+                OnCALog?.Invoke($"◄── Signed certificate received from CA ✓");
+                OnCALog?.Invoke($"CA Root certificate stored for chain validation ✓");
                 OnLog?.Invoke("Dynamic certificate obtained successfully from CA");
             }
 
             _serverCertificate = _certificateAgent.Certificate;
             _caCertificate = _certificateAgent.CaCertificate;
 
+            OnCALog?.Invoke($"═══ CA Certificate Exchange Complete ═══");
+            OnCALog?.Invoke($"Server certificate: {_serverCertificate.Subject}");
+            OnCALog?.Invoke($"Valid until: {_serverCertificate.NotAfter}");
+            OnCALog?.Invoke($"Issuer: {_serverCertificate.Issuer}");
             OnLog?.Invoke("Server certificate ready for mTLS");
         }
 
@@ -170,7 +190,12 @@ namespace FileTransfer.Server.Networking
                 return;
 
             // Declare caHost/caPort outside try for catch block access
-            string caHost = ConfigurationManager.AppSettings["CAHost"] ?? "127.0.0.1";
+            string caHost = ConfigurationManager.AppSettings["CAHost"];
+            if (string.IsNullOrWhiteSpace(caHost))
+                caHost = GetLocalIpAddress();
+            if (string.IsNullOrWhiteSpace(caHost))
+                caHost = "127.0.0.1";
+
             int caPort = int.TryParse(
                 ConfigurationManager.AppSettings["CAPort"], out int p) ? p : 9443;
 
@@ -178,6 +203,10 @@ namespace FileTransfer.Server.Networking
             int maxRetries = 3;
             int retryDelayMs = 1000;
             Exception lastException = null;
+
+            OnCALog?.Invoke($"═══ PHASE 1: Server ↔ CA Certificate Exchange ═══");
+            OnCALog?.Invoke($"CA Server: {caHost}:{caPort}");
+            OnCALog?.Invoke($"Max retries: {maxRetries}");
 
             for (int retry = 0; retry < maxRetries; retry++)
             {
@@ -187,6 +216,7 @@ namespace FileTransfer.Server.Networking
                     if (string.IsNullOrWhiteSpace(hostname))
                         hostname = "127.0.0.1";
 
+                    OnCALog?.Invoke($"Attempt {retry + 1}/{maxRetries}: Connecting to CA...");
                     OnLog?.Invoke($"Initializing certificate agent (attempt {retry + 1}/{maxRetries}, CA: {caHost}:{caPort})...");
 
                     _certificateAgent = new CertificateAgent(
@@ -196,24 +226,40 @@ namespace FileTransfer.Server.Networking
                         storagePath: Path.Combine(
                             AppDomain.CurrentDomain.BaseDirectory, "Certificates"));
 
+                    OnCALog?.Invoke($"Initializing CertificateAgent (entity: {hostname}, type: server)...");
                     await _certificateAgent.InitializeAsync();
 
                     if (_certificateAgent.HasCertificate)
                     {
+                        OnCALog?.Invoke($"Cached certificate FOUND — validating...");
+                        OnCALog?.Invoke($"  Subject: {_certificateAgent.Certificate.Subject}");
+                        OnCALog?.Invoke($"  Valid: {_certificateAgent.Certificate.NotAfter}");
+                        OnCALog?.Invoke($"  Thumbprint: {_certificateAgent.Certificate.Thumbprint}");
                         OnLog?.Invoke("Loaded existing server certificate from local storage");
                     }
                     else
                     {
+                        OnCALog?.Invoke($"No cached certificate — requesting new one from CA...");
+                        OnCALog?.Invoke($"  Step 1: Generating RSA 2048 key pair ✓");
+                        OnCALog?.Invoke($"  Step 2: Building CSR with SAN: {hostname}, localhost");
                         OnLog?.Invoke("No valid certificate found. Requesting from CA...");
+                        OnCALog?.Invoke($"  Step 3: Sending CSR to CA via TCP ({caHost}:{caPort})...");
                         await _certificateAgent.EnsureCertificateAsync(
                             dnsNames: new[] { hostname, "localhost" },
                             ipAddresses: new[] { hostname, "127.0.0.1" });
+                        OnCALog?.Invoke($"  Step 4: ✅ Certificate signed and received from CA");
+                        OnCALog?.Invoke($"  Step 5: Saving certificate to local storage ✓");
                         OnLog?.Invoke("Dynamic certificate obtained successfully from CA");
                     }
 
                     _serverCertificate = _certificateAgent.Certificate;
                     _caCertificate = _certificateAgent.CaCertificate;
 
+                    OnCALog?.Invoke($"═══ Certificate Exchange Complete ═══");
+                    OnCALog?.Invoke($"  Server cert CN: {_serverCertificate.Subject}");
+                    OnCALog?.Invoke($"  Issuer: {_serverCertificate.Issuer}");
+                    OnCALog?.Invoke($"  Expiry: {_serverCertificate.NotAfter}");
+                    OnCALog?.Invoke($"  CA Thumbprint: {_certificateAgent.CaThumbprint}");
                     OnLog?.Invoke("Server certificate ready for mTLS");
                     lastException = null;
                     break; // Success - exit retry loop
@@ -221,11 +267,13 @@ namespace FileTransfer.Server.Networking
                 catch (Exception ex)
                 {
                     lastException = ex;
+                    OnCALog?.Invoke($"❌ Failed to obtain certificate (attempt {retry + 1}/{maxRetries}): {ex.Message}");
                     OnLog?.Invoke($"Failed to obtain server certificate (attempt {retry + 1}/{maxRetries}): {ex.Message}");
 
                     if (retry < maxRetries - 1)
                     {
                         int delay = retryDelayMs * (retry + 1);
+                        OnCALog?.Invoke($"Retrying in {delay}ms...");
                         OnLog?.Invoke($"Retrying in {delay}ms...");
                         await Task.Delay(delay);
                     }
@@ -618,23 +666,36 @@ namespace FileTransfer.Server.Networking
 
         private BaseResponseDto HandleGetFileList(TcpClient client)
         {
-            string username = GetCurrentUsername(client);
-            string storageFolder = GetUserStorageFolder(username);
+            string currentUsername = GetCurrentUsername(client);
+            string storageRoot = GetStorageFolder();
 
+            // Only return files of the current user
             List<FileInfoDto> files = new List<FileInfoDto>();
-            foreach (string filePath in Directory.GetFiles(storageFolder))
+            string userFolder = GetUserStorageFolder(currentUsername);
+
+            if (Directory.Exists(userFolder))
             {
-                FileInfo info = new FileInfo(filePath);
-                files.Add(new FileInfoDto { FileName = info.Name, FileSize = info.Length });
+                foreach (string filePath in Directory.GetFiles(userFolder))
+                {
+                    FileInfo info = new FileInfo(filePath);
+                    files.Add(new FileInfoDto
+                    {
+                        FileName = info.Name,
+                        FileSize = info.Length,
+                        UserName = currentUsername
+                    });
+                }
             }
 
-            OnLog?.Invoke("File list requested by: " + username);
+            OnLog?.Invoke("File list requested by: " + currentUsername + 
+                " - found " + files.Count + " file(s)");
 
             return new FileListResponseDto
             {
                 Success = true,
                 Message = "Lấy danh sách file thành công",
-                Files = files
+                Files = files,
+                AllUsers = new List<string>() // Empty - never expose other usernames
             };
         }
 
@@ -949,7 +1010,19 @@ namespace FileTransfer.Server.Networking
         private static string GetLocalIpAddress()
         {
             var host = System.Net.Dns.GetHostEntry(System.Net.Dns.GetHostName());
-            var ip = host.AddressList.FirstOrDefault(x => x.AddressFamily == AddressFamily.InterNetwork);
+            // Try to get a private LAN IP (192.168.x.x, 10.x.x.x, 172.16.x.x)
+            // If multiple IPs exist (e.g. LAN + VPN), prefer the LAN one.
+            var ip = host.AddressList
+                .Where(x => x.AddressFamily == AddressFamily.InterNetwork)
+                .OrderByDescending(x =>
+                {
+                    var bytes = x.GetAddressBytes();
+                    if (bytes[0] == 192 && bytes[1] == 168) return 10; // LAN
+                    if (bytes[0] == 10) return 9;                       // LAN
+                    if (bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31) return 8; // LAN
+                    return 0; // VPN or other
+                })
+                .FirstOrDefault();
             return ip?.ToString() ?? "127.0.0.1";
         }
 

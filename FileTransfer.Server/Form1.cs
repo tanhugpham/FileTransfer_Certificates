@@ -111,12 +111,22 @@ namespace FileTransfer.Server
 
             _server = new TcpServer();
             _server.OnLog += AddLog;
+            _server.OnCALog += AddCALog;
 
             _timer = new Timer { Interval = 1000 };
             _timer.Tick += Timer_Tick;
             _timer.Start();
 
             AddLog("Server UI initialized.");
+            AddLog("═══ Ready — Server-CA flow will be visualized here on Start ═══");
+        }
+
+        /// <summary>
+        /// Handles CA-specific log events from TcpServer, writing to Server's activity log.
+        /// </summary>
+        private void AddCALog(string message)
+        {
+            AddLog("[CA] " + message);
         }
 
         // ────────────────────────────────────────────────────
@@ -658,6 +668,8 @@ namespace FileTransfer.Server
 
             _pushTimer.Start();
             AddLog("Starting server...");
+            AddLog("═══ SERVER STARTING — Initiating CA Certificate Exchange ═══");
+            AddLog("[CA]  Server (WinForms) ──TCP──▶ CA (Console)  [Auto-detect LAN IP:9443]");
 
             await Task.Run(async () => await _server.StartAsync(port));
         }
@@ -680,6 +692,7 @@ namespace FileTransfer.Server
                 lblFooter.Text = "Server paused — click Resume to continue";
 
                 AddLog("Server stopped.");
+                AddLog("═══ SERVER STOPPED — CA connection closed ═══");
             }
             else
             {
@@ -698,6 +711,7 @@ namespace FileTransfer.Server
 
                 _pushTimer.Start();
                 AddLog("Resuming server...");
+                AddLog("═══ SERVER RESUMING — Re-initiating CA Certificate Exchange ═══");
 
                 int.TryParse(txtPort.Text, out int port);
                 await Task.Run(async () => await _server.StartAsync(port));
@@ -707,6 +721,7 @@ namespace FileTransfer.Server
         private async void btnRestart_Click(object sender, EventArgs e)
         {
             AddLog("Restarting server...");
+            AddLog("═══ SERVER RESTARTING ═══");
             _server.Stop();
             await Task.Delay(500);
             btnStart_Click(sender, e);
@@ -722,7 +737,11 @@ namespace FileTransfer.Server
         {
             string path = GetStorageFolder();
             if (!Directory.Exists(path)) Directory.CreateDirectory(path);
-            Process.Start(path);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = path,
+                UseShellExecute = true
+            });
         }
 
         private async void btnClearDbLogs_Click(object sender, EventArgs e)

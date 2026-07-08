@@ -10,13 +10,6 @@ using System.Threading.Tasks;
 
 namespace FileTransfer.Shared.Security
 {
-    /// <summary>
-    /// Certificate Agent using native .NET 8 APIs.
-    /// - RSA.Create() instead of RSACryptoServiceProvider
-    /// - ExportSubjectPublicKeyInfo instead of ToXmlString
-    /// - CopyWithPrivateKey instead of PrivateKey setter
-    /// - Async file I/O natively
-    /// </summary>
     public sealed class CertificateAgent : IDisposable
     {
         private readonly string _caHost;
@@ -38,7 +31,12 @@ namespace FileTransfer.Shared.Security
         public X509Certificate2 Certificate => _currentCertificate;
         public X509Certificate2 CaCertificate => _caCertificate;
         public bool HasCertificate => _currentCertificate != null &&
-                                       DateTime.UtcNow < _currentCertificate.NotAfter.ToUniversalTime();
+                                       DateTime.UtcNow < _currentCertificate.NotAfter.ToUniversalTime() &&
+                                       _caCertificate != null;
+        /// <summary>
+        /// Thumbprint of the CA cert used to sign our current certificate.
+        /// </summary>
+        public string CaThumbprint => _caCertificate?.Thumbprint;
 
         public CertificateAgent(
             string caHost, int caPort, string entityName, string entityType,
@@ -63,15 +61,125 @@ namespace FileTransfer.Shared.Security
                 if (_initialized) return;
                 _rsaKey = RSA.Create(KeySize);
                 _initialized = true;
-                await LoadFromLocalStorageAsync(ct);
+
+                // Load cached certs. If they fail chain validation against their own CA,
+                // delete them and we'll request fresh ones.
+                bool cacheLoaded = await LoadFromLocalStorageAsync(ct);
+                if (cacheLoaded && _currentCertificate != null && _caCertificate != null)
+                {
+                    // Validate the cached cert is validly signed by the cached CA
+                    try
+                    {
+                        using var chain = new X509Chain();
+                        chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                        chain.ChainPolicy.RevocationFlag = X509RevocationFlag.ExcludeRoot;
+                        chain.ChainPolicy.VerificationFlags = X509VerificationFlags.AllowUnknownCertificateAuthority;
+                        chain.ChainPolicy.ExtraStore.Add(_caCertificate);
+
+                        if (!chain.Build(_currentCertificate))
+                        {
+                            System.Diagnostics.Debug.WriteLine(
+                                $"CA: Cached cert failed chain validation. Deleting cache.");
+                            DeleteLocalStorage();
+                            _currentCertificate?.Dispose();
+                            _currentCertificate = null;
+                            _caCertificate?.Dispose();
+                            _caCertificate = null;
+                        }
+                        else
+                        {
+                            // Verify the issuer thumbprint matches our cached CA
+                            bool hasTrustedRoot = false;
+                            foreach (X509ChainElement element in chain.ChainElements)
+                            {
+                                if (element.Certificate.Thumbprint.Equals(
+                                    _caCertificate.Thumbprint, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    hasTrustedRoot = true;
+                                    break;
+                                }
+                            }
+                            if (!hasTrustedRoot)
+                            {
+                                DeleteLocalStorage();
+                                _currentCertificate?.Dispose();
+                                _currentCertificate = null;
+                                _caCertificate?.Dispose();
+                                _caCertificate = null;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        DeleteLocalStorage();
+                        _currentCertificate?.Dispose();
+                        _currentCertificate = null;
+                        _caCertificate?.Dispose();
+                        _caCertificate = null;
+                    }
+                }
             }
             finally { _certLock.Release(); }
+        }
+
+        /// <summary>
+        /// Fetch the current CA Root certificate from the running CA server.
+        /// Returns null on failure.
+        /// </summary>
+        private async Task<byte[]> FetchCurrentCaRootDerAsync()
+        {
+            try
+            {
+                using var tcp = new TcpClient();
+                await tcp.ConnectAsync(_caHost, _caPort);
+                using var stream = tcp.GetStream();
+                using var reader = new StreamReader(stream, Encoding.UTF8, false, 8192, true);
+                string caB64 = await reader.ReadLineAsync();
+                if (string.IsNullOrWhiteSpace(caB64)) return null;
+                return Convert.FromBase64String(caB64);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Check if the cached CA root matches the currently running CA.
+        /// </summary>
+        private bool IsCachedCaStillValid(byte[] currentCaDer)
+        {
+            string caPath = GetCaCertPath();
+            if (!File.Exists(caPath)) return false;
+            try
+            {
+                byte[] cachedDer = File.ReadAllBytes(caPath);
+                if (currentCaDer.Length != cachedDer.Length) return false;
+                for (int i = 0; i < currentCaDer.Length; i++)
+                    if (currentCaDer[i] != cachedDer[i]) return false;
+                return true;
+            }
+            catch { return false; }
         }
 
         public async Task EnsureCertificateAsync(
             string[] dnsNames = null, string[] ipAddresses = null, CancellationToken ct = default)
         {
-            if (HasCertificate) return;
+            if (HasCertificate)
+            {
+                // Verify the cached CA root still matches the currently running CA
+                byte[] liveCaDer = await FetchCurrentCaRootDerAsync();
+                if (liveCaDer != null && liveCaDer.Length > 0 && IsCachedCaStillValid(liveCaDer))
+                    return; // Good → reuse
+
+                // CA root changed → delete cache and re-enroll
+                System.Diagnostics.Debug.WriteLine("CA root changed, re-enrolling...");
+                DeleteLocalStorage();
+                _currentCertificate?.Dispose();
+                _currentCertificate = null;
+                _caCertificate?.Dispose();
+                _caCertificate = null;
+            }
             await RequestCertificateFromCAAsync(dnsNames, ipAddresses, ct);
         }
 
@@ -82,7 +190,6 @@ namespace FileTransfer.Shared.Security
             await _certLock.WaitAsync(ct);
             try
             {
-                // Export public key as DER SubjectPublicKeyInfo (native .NET 8)
                 byte[] pubKeyDer = _rsaKey.ExportSubjectPublicKeyInfo();
                 string pubKeyBase64 = Convert.ToBase64String(pubKeyDer);
 
@@ -105,8 +212,7 @@ namespace FileTransfer.Shared.Security
                 byte[] caCertDer = Convert.FromBase64String(response.CaCertificateBase64);
                 var signedCert = new X509Certificate2(certDer);
 
-                // CopyWithPrivateKey + immediate PFX export/import to persist the key
-                // (SslStream requires persisted keys, not ephemeral)
+                // Persist the private key via PFX export/import
                 using var certWithKey = signedCert.CopyWithPrivateKey(_rsaKey);
                 string tempPw = Guid.NewGuid().ToString("N");
                 byte[] pfxBytes = certWithKey.Export(X509ContentType.Pkcs12, tempPw);
@@ -114,8 +220,11 @@ namespace FileTransfer.Shared.Security
                     X509KeyStorageFlags.Exportable | X509KeyStorageFlags.PersistKeySet);
                 Array.Clear(pfxBytes, 0, pfxBytes.Length);
 
+                // CA certificate from the CA response
+                _caCertificate?.Dispose();
                 _caCertificate = new X509Certificate2(caCertDer);
 
+                // Save to local storage
                 await SaveToLocalStorageAsync(_currentCertificate, _caCertificate, ct);
                 signedCert.Dispose();
             }
@@ -144,16 +253,20 @@ namespace FileTransfer.Shared.Security
             using var reader = new StreamReader(stream, Encoding.UTF8, false, 8192, true);
             using var writer = new StreamWriter(stream, Encoding.UTF8, 8192, true) { AutoFlush = true };
 
+            // Step 1: Receive CA certificate from CA server (ALWAYS the LIVE CA cert)
             string caCertBase64 = await reader.ReadLineAsync();
             if (string.IsNullOrWhiteSpace(caCertBase64))
                 throw new InvalidOperationException("CA did not send a certificate");
             byte[] caCertDer = Convert.FromBase64String(caCertBase64);
+            _caCertificate?.Dispose();
             _caCertificate = new X509Certificate2(caCertDer);
 
+            // Step 2: Send CSR
             string csrJson = JsonConvert.SerializeObject(csr);
             await writer.WriteLineAsync(csrJson);
             await writer.FlushAsync();
 
+            // Step 3: Receive signed certificate
             string responseJson = await reader.ReadLineAsync();
             if (string.IsNullOrWhiteSpace(responseJson))
                 throw new InvalidOperationException("CA did not return a response");
@@ -178,12 +291,17 @@ namespace FileTransfer.Shared.Security
             Array.Clear(pwBytes, 0, pwBytes.Length);
         }
 
-        private async Task LoadFromLocalStorageAsync(CancellationToken ct)
+        /// <summary>
+        /// Load cached certificates from local storage.
+        /// Returns true if cache existed, false otherwise.
+        /// </summary>
+        private async Task<bool> LoadFromLocalStorageAsync(CancellationToken ct)
         {
             string pfxPath = GetPfxPath();
             string pwPath = GetPasswordPath();
             string caPath = GetCaCertPath();
-            if (!File.Exists(pfxPath) || !File.Exists(pwPath) || !File.Exists(caPath)) return;
+            if (!File.Exists(pfxPath) || !File.Exists(pwPath) || !File.Exists(caPath))
+                return false;
 
             try
             {
@@ -193,17 +311,19 @@ namespace FileTransfer.Shared.Security
                 string pfxPw = Encoding.UTF8.GetString(pwBytes);
                 Array.Clear(pwBytes, 0, pwBytes.Length);
 
-                // Load the PFX - it has the private key embedded
                 _currentCertificate = new X509Certificate2(pfxPath, pfxPw,
                     X509KeyStorageFlags.Exportable | X509KeyStorageFlags.PersistKeySet);
 
                 byte[] caDer = await File.ReadAllBytesAsync(caPath, ct);
                 _caCertificate = new X509Certificate2(caDer);
+
                 Array.Clear(encPw, 0, encPw.Length);
+                return true;
             }
             catch
             {
                 DeleteLocalStorage();
+                return false;
             }
         }
 
